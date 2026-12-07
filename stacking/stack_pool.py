@@ -1,0 +1,67 @@
+"""Wide logistic stack on the pool (logit-rank inputs). Honest score: outer 5-fold CV of the stacker,
+repeated over seeds. Usage: python stack_pool.py [--exclude prefix,...] [--only prefix,...] [--C 0.01,0.03]
+Writes pool/stack_test.npy (fit on all train rows with the best C) and pool/stack_oof.npy."""
+
+import argparse
+import json
+
+import numpy as np
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import StratifiedKFold
+
+from common import ROOT, load
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--exclude", default="am:sameer_glm10f")
+ap.add_argument("--only", default="")
+ap.add_argument("--C", default="0.003,0.01,0.03")
+ap.add_argument("--seeds", default="7,8,9")
+ap.add_argument("--gap", type=float, default=0.008)
+ap.add_argument("--tag", default="")
+args = ap.parse_args()
+
+P = ROOT / "pool"
+_, y, _ = load()
+info = json.load(open(P / "pool_names.json"))
+names = list(info)
+O, T = np.load(P / "pool_oof.npy"), np.load(P / "pool_test.npy")
+ex = [e for e in args.exclude.split(",") if e]
+only = [e for e in args.only.split(",") if e]
+keep = [i for i, n in enumerate(names)
+        if not any(n.startswith(e) for e in ex) and (not only or any(n.startswith(o) for o in only))]
+best = max(info[names[i]] for i in keep)
+keep = [i for i in keep if info[names[i]] >= best - args.gap]
+# drop near-duplicates (corr of logit ranks > 0.99995), keeping the stronger member
+keep.sort(key=lambda i: -info[names[i]])
+C_ = np.corrcoef(O[:, keep].T)
+sel = []
+for a in range(len(keep)):
+    if all(C_[a, b] < 0.99995 for b in sel):
+        sel.append(a)
+keep = [keep[a] for a in sel]
+print(f"members used: {len(keep)}")
+X, XT = O[:, keep], T[:, keep]
+mu, sd = X.mean(0), X.std(0)
+X, XT = (X - mu) / sd, (XT - mu) / sd
+
+res = {}
+for C in [float(c) for c in args.C.split(",")]:
+    scores = []
+    for s in [int(v) for v in args.seeds.split(",")]:
+        oof = np.zeros(len(y))
+        for a, v in StratifiedKFold(5, shuffle=True, random_state=s).split(X, y):
+            m = LogisticRegression(C=C, max_iter=3000).fit(X[a], y.values[a])
+            oof[v] = m.decision_function(X[v])
+        scores.append(roc_auc_score(y, oof))
+        if s == int(args.seeds.split(",")[0]):
+            res.setdefault("oof", {})[C] = oof
+    res[C] = np.mean(scores)
+    print(f"C={C}: nested stack AUC = {res[C]:.6f}  (seeds: {np.round(scores, 6).tolist()})", flush=True)
+bC = max((c for c in res if isinstance(c, float)), key=lambda c: res[c])
+m = LogisticRegression(C=bC, max_iter=3000).fit(X, y.values)
+w = sorted(zip([names[i] for i in keep], m.coef_[0]), key=lambda t: -abs(t[1]))
+print("top weights:", [(n, round(c, 3)) for n, c in w[:12]])
+np.save(P / f"stack{args.tag}_test.npy", m.decision_function(XT))
+np.save(P / f"stack{args.tag}_oof.npy", res["oof"][bC])
+print(f"best C={bC} AUC={res[bC]:.6f}")
